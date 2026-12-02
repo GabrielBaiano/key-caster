@@ -687,3 +687,25 @@ def test_close_event_clean_termination(qapp):
     assert win.worker._terminated is True
 
 
+def test_app_icon_and_tray_indicator(qapp):
+    from src.__main__ import resolve_app_icon
+
+    icon = resolve_app_icon()
+    assert not icon.isNull()
+
+    win = MainWindow(start_worker=False, enable_tray=True)
+    assert not win.windowIcon().isNull()
+    assert win.tray_icon is not None
+    assert win.tray_menu is not None
+    assert "Active" in win.tray_icon.toolTip()
+
+    win.on_privacy_toggled(True)
+    assert "Privacy" in win.tray_icon.toolTip()
+
+    win.on_pause_toggled(True)
+    assert "Paused" in win.tray_icon.toolTip()
+
+    win.close()
+
+
+

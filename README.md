@@ -1,12 +1,28 @@
-# Key-caster
+<p align="center">
+  <img src="assets/key-caster-512.png" alt="Key-caster" width="128">
+</p>
 
-Lightweight on-screen keystroke displayer for Linux, inspired by KeyCastr for macOS.
+<h1 align="center">Key-caster</h1>
 
-Independent project based on the original work by [bm-mit/key-caster](https://github.com/bm-mit/key-caster), modernized and actively maintained for current Linux desktops (Wayland, COSMIC, and X11) with non-root execution, per-device hardware layout routing, and robust device hotplugging.
+<p align="center">
+  <a href="https://github.com/GabrielBaiano/key-caster/actions/workflows/ci.yml"><img src="https://github.com/GabrielBaiano/key-caster/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/GabrielBaiano/key-caster/releases/latest"><img src="https://img.shields.io/github/v/release/GabrielBaiano/key-caster" alt="Release"></a>
+  <a href="https://github.com/GabrielBaiano/key-caster/releases"><img src="https://img.shields.io/github/downloads/GabrielBaiano/key-caster/total?color=brightgreen" alt="Downloads"></a>
+  <a href="https://github.com/GabrielBaiano/homebrew-tap"><img src="https://img.shields.io/badge/homebrew-tap-FBB040?logo=homebrew&logoColor=white" alt="Homebrew"></a>
+  <a href="https://www.gnu.org/licenses/gpl-3.0"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License: GPL v3"></a>
+</p>
+
+<p align="center">
+  Lightweight on-screen keystroke displayer for Linux, inspired by KeyCastr for macOS.
+</p>
+
+Independent project based on the original work by [bm-mit/key-caster](https://github.com/bm-mit/key-caster), modernized and actively maintained for current Linux desktops (Wayland, COSMIC, and X11) with non-root execution, system tray indicator, per-device hardware layout routing, and robust device hotplugging.
 
 ## Demo
 
-![Key-caster Demo](assets/demo.gif)
+<p align="center">
+  <img src="assets/demo.gif" alt="Key-caster Demo">
+</p>
 
 ## Prerequisites
 

@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-02
+
+### Feat
+- **System Tray Active Indicator**: Added a live `QSystemTrayIcon` indicator using the new sculpted black `K` keycap icon so desktop panels clearly show when Key-caster is running, with dynamic status tooltips (`Active`, `Paused`, `Privacy Masking`), left-click to raise, middle-click to toggle pause, and full synchronized context menu.
+- **3D Keycap Application Icon & Docs**: Replaced the application icon across `assets/`, `src/assets/`, desktop launcher entries, and README header with a high-resolution 3D sculpted black `K` keycap icon and added CI/Release/Downloads/Homebrew badges.
+- **GitHub Actions CI**: Added automated headless `pytest` suite execution via `xvfb-run` on Ubuntu.
+
 ## [1.2.1] - 2026-11-09
 
 ### Fix

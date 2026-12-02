@@ -30,8 +30,27 @@ def make_window_sticky_and_top(win_id: int):
 
 from PyQt5 import QtCore, QtWidgets
 from PyQt5.QtCore import QPoint, QRect, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
-from PyQt5.QtGui import QRegion
-from PyQt5.QtWidgets import QApplication, QDesktopWidget, QMainWindow, QMenu
+from PyQt5.QtGui import QIcon, QRegion
+from PyQt5.QtWidgets import QApplication, QDesktopWidget, QMainWindow, QMenu, QSystemTrayIcon
+
+
+def resolve_app_icon() -> QIcon:
+    """Resolves the Key-caster 'K' keycap icon across source, pipx/venv, and system installs."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(here, "assets", "key-caster.png"),
+        os.path.abspath(os.path.join(here, "..", "assets", "key-caster.png")),
+        os.path.abspath(os.path.join(here, "..", "assets", "key-caster-512.png")),
+        os.path.join(sys.prefix, "share", "icons", "hicolor", "256x256", "apps", "key-caster.png"),
+        os.path.expanduser("~/.local/share/icons/hicolor/256x256/apps/key-caster.png"),
+        "/usr/share/icons/hicolor/256x256/apps/key-caster.png",
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            icon = QIcon(path)
+            if not icon.isNull():
+                return icon
+    return QIcon.fromTheme("key-caster")
 
 try:
     from ui.CentralWidget import CentralWidget
@@ -620,6 +639,7 @@ class MainWindow(QMainWindow):
         privacy: bool = False,
         config_path: str = None,
         save_state_enabled: bool = False,
+        enable_tray: Optional[bool] = None,
     ):
         super().__init__()
 
@@ -643,8 +663,11 @@ class MainWindow(QMainWindow):
         self._setting_preset = False
         self._adjusting_width = False
 
+        self.app_icon = resolve_app_icon()
         self.setWindowTitle("Key-caster")
         self.setObjectName("key-caster")
+        if not self.app_icon.isNull():
+            self.setWindowIcon(self.app_icon)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WA_X11DoNotAcceptFocus, True)
@@ -700,8 +723,49 @@ class MainWindow(QMainWindow):
         if self.is_paused:
             self.key_dis.set_paused(True)
 
+        self.tray_icon: Optional[QSystemTrayIcon] = None
+        self.tray_menu: Optional[QMenu] = None
+        should_enable_tray = start_worker if enable_tray is None else enable_tray
+        if should_enable_tray:
+            self.setup_tray_icon()
+
         if start_worker:
             self.worker.start()
+
+    def setup_tray_icon(self):
+        """Creates the top-bar / system tray indicator using the black 'K' keycap icon."""
+        try:
+            self.tray_icon = QSystemTrayIcon(self.app_icon, self)
+            self.tray_menu = QMenu()
+            self._apply_menu_style(self.tray_menu)
+            self.tray_menu.aboutToShow.connect(lambda: self._populate_context_menu(self.tray_menu, from_tray=True))
+            self._populate_context_menu(self.tray_menu, from_tray=True)
+            self.tray_icon.setContextMenu(self.tray_menu)
+            self.tray_icon.activated.connect(self.on_tray_activated)
+            self.update_tray_tooltip()
+            if QSystemTrayIcon.isSystemTrayAvailable():
+                self.tray_icon.show()
+        except Exception:
+            self.tray_icon = None
+
+    def update_tray_tooltip(self):
+        if not self.tray_icon:
+            return
+        if self.is_paused:
+            status = "Key-caster — Paused"
+        elif self.is_privacy:
+            status = "Key-caster — Active (Privacy Masking)"
+        else:
+            status = "Key-caster — Active"
+        self.tray_icon.setToolTip(status)
+
+    def on_tray_activated(self, reason):
+        if reason == QSystemTrayIcon.Trigger:
+            if not self.isVisible():
+                self.show()
+            self.raise_()
+        elif reason == QSystemTrayIcon.MiddleClick:
+            self.toggle_pause()
 
     @pyqtSlot(str)
     def on_layout_switched(self, layout: str):
@@ -882,10 +946,12 @@ class MainWindow(QMainWindow):
         self.clear_display()
         self.key_dis.set_paused(is_paused)
         self.update_card_width()
+        self.update_tray_tooltip()
 
     @pyqtSlot(bool)
     def on_privacy_toggled(self, is_privacy: bool):
         self.is_privacy = is_privacy
+        self.update_tray_tooltip()
 
     def toggle_pause(self):
         if hasattr(self, "worker") and self.worker:
@@ -1050,9 +1116,7 @@ class MainWindow(QMainWindow):
             self.is_custom_pos = True
             self.current_position = "custom"
 
-    # Context menu for quick actions
-    def contextMenuEvent(self, event):
-        menu = QMenu(self)
+    def _apply_menu_style(self, menu: QMenu):
         menu.setStyleSheet("""
             QMenu {
                 background-color: #27272a;
@@ -1066,27 +1130,41 @@ class MainWindow(QMainWindow):
             }
         """)
 
+    def _populate_context_menu(self, menu: QMenu, from_tray: bool = False):
+        menu.clear()
+
+        if from_tray:
+            show_act = menu.addAction("Show / Raise Overlay")
+            show_act.triggered.connect(lambda: (self.show(), self.raise_()))
+            menu.addSeparator()
+
         clear_act = menu.addAction("Clear Keys")
+        clear_act.triggered.connect(self.clear_display)
+
         auto_hide_text = "Disable Auto-Hide" if self.timeout > 0 else "Enable Auto-Hide"
         toggle_act = menu.addAction(auto_hide_text)
+        toggle_act.triggered.connect(self.toggle_auto_hide)
 
         pause_text = "Resume Capturing (Super+Shift+P)" if self.is_paused else "Pause Capturing (Super+Shift+P)"
         pause_act = menu.addAction(pause_text)
+        pause_act.triggered.connect(self.toggle_pause)
 
         privacy_text = "Disable Privacy Masking (Super+Shift+S)" if self.is_privacy else "Enable Privacy Masking (Super+Shift+S)"
         privacy_act = menu.addAction(privacy_text)
+        privacy_act.triggered.connect(self.toggle_privacy)
 
         layout_menu = menu.addMenu("Keyboard Layout")
-        layout_menu.setStyleSheet(menu.styleSheet())
-        l_group = QtWidgets.QActionGroup(self)
+        self._apply_menu_style(layout_menu)
+        l_group = QtWidgets.QActionGroup(menu)
         l_auto = layout_menu.addAction("Auto (Per-Device: Notebook=BR, External=US)")
         l_us_intl = layout_menu.addAction("US International (alt-intl)")
         l_abnt2 = layout_menu.addAction("BR ABNT2 (ThinkPad)")
         l_us = layout_menu.addAction("US Standard")
 
-        for act in (l_auto, l_us_intl, l_abnt2, l_us):
+        for act, val in ((l_auto, "auto"), (l_us_intl, "us-intl"), (l_abnt2, "abnt2"), (l_us, "us")):
             act.setCheckable(True)
             l_group.addAction(act)
+            act.triggered.connect(lambda _checked=False, v=val: self.set_keyboard_layout(v))
 
         current = "auto" if (hasattr(self, "worker") and self.worker.is_auto) else self.layout
         if current == "auto":
@@ -1099,106 +1177,73 @@ class MainWindow(QMainWindow):
             l_us.setChecked(True)
 
         theme_menu = menu.addMenu("Theme")
-        theme_menu.setStyleSheet(menu.styleSheet())
-        t_group = QtWidgets.QActionGroup(self)
-        theme_actions = {}
+        self._apply_menu_style(theme_menu)
+        t_group = QtWidgets.QActionGroup(menu)
         for key, t_obj in BUILTIN_THEMES.items():
             act = theme_menu.addAction(t_obj.label)
             act.setCheckable(True)
             t_group.addAction(act)
-            theme_actions[act] = key
             if self.theme_name == key:
                 act.setChecked(True)
+            act.triggered.connect(lambda _checked=False, k=key: self.set_theme(k))
 
         if self.custom_theme:
             act_custom = theme_menu.addAction("Custom")
             act_custom.setCheckable(True)
             t_group.addAction(act_custom)
-            theme_actions[act_custom] = "custom"
             if self.theme_name == "custom":
                 act_custom.setChecked(True)
+            act_custom.triggered.connect(lambda _checked=False: self.set_theme("custom"))
 
         pos_menu = menu.addMenu("Position")
-        pos_menu.setStyleSheet(menu.styleSheet())
-        p_br = pos_menu.addAction("Bottom Right")
-        p_bc = pos_menu.addAction("Bottom Center")
-        p_bl = pos_menu.addAction("Bottom Left")
-        p_tr = pos_menu.addAction("Top Right")
-        p_tc = pos_menu.addAction("Top Center")
-        p_tl = pos_menu.addAction("Top Left")
-        p_c = pos_menu.addAction("Center")
+        self._apply_menu_style(pos_menu)
+        for label, preset in (
+            ("Bottom Right", "bottom-right"),
+            ("Bottom Center", "bottom-center"),
+            ("Bottom Left", "bottom-left"),
+            ("Top Right", "top-right"),
+            ("Top Center", "top-center"),
+            ("Top Left", "top-left"),
+            ("Center", "center"),
+        ):
+            p_act = pos_menu.addAction(label)
+            p_act.triggered.connect(lambda _checked=False, p=preset: self.location_on_the_screen(p))
 
         opacity_menu = menu.addMenu("Opacity")
-        opacity_menu.setStyleSheet(menu.styleSheet())
-        o_group = QtWidgets.QActionGroup(self)
-        o_100 = opacity_menu.addAction("100%")
-        o_90 = opacity_menu.addAction("90%")
-        o_80 = opacity_menu.addAction("80%")
-        o_70 = opacity_menu.addAction("70%")
-        o_50 = opacity_menu.addAction("50%")
+        self._apply_menu_style(opacity_menu)
+        o_group = QtWidgets.QActionGroup(menu)
+        op_actions = []
+        for label, val in (("100%", 1.0), ("90%", 0.90), ("80%", 0.80), ("70%", 0.70), ("50%", 0.50)):
+            o_act = opacity_menu.addAction(label)
+            o_act.setCheckable(True)
+            o_group.addAction(o_act)
+            o_act.triggered.connect(lambda _checked=False, v=val: self.set_opacity(v))
+            op_actions.append((o_act, val))
 
-        op_actions = [
-            (o_100, 1.0),
-            (o_90, 0.90),
-            (o_80, 0.80),
-            (o_70, 0.70),
-            (o_50, 0.50),
-        ]
         closest_act = min(op_actions, key=lambda pair: abs(pair[1] - self.opacity_val))[0]
-        for act, _ in op_actions:
-            act.setCheckable(True)
-            o_group.addAction(act)
         closest_act.setChecked(True)
 
         menu.addSeparator()
         exit_act = menu.addAction("Exit Key-caster")
+        exit_act.triggered.connect(self._exit_application)
 
-        action = menu.exec_(self.mapToGlobal(event.pos()))
-        if action == exit_act:
-            self.close()
-            app = QApplication.instance()
-            if app:
-                app.quit()
-        elif action == clear_act:
-            self.clear_display()
-        elif action == toggle_act:
-            self.toggle_auto_hide()
-        elif action == pause_act:
-            self.toggle_pause()
-        elif action == privacy_act:
-            self.toggle_privacy()
-        elif action == l_auto:
-            self.set_keyboard_layout("auto")
-        elif action == l_us_intl:
-            self.set_keyboard_layout("us-intl")
-        elif action == l_abnt2:
-            self.set_keyboard_layout("abnt2")
-        elif action == l_us:
-            self.set_keyboard_layout("us")
-        elif action in theme_actions:
-            self.set_theme(theme_actions[action])
-        elif action == p_br:
-            self.location_on_the_screen("bottom-right")
-        elif action == p_bc:
-            self.location_on_the_screen("bottom-center")
-        elif action == p_bl:
-            self.location_on_the_screen("bottom-left")
-        elif action == p_tr:
-            self.location_on_the_screen("top-right")
-        elif action == p_tc:
-            self.location_on_the_screen("top-center")
-        elif action == p_tl:
-            self.location_on_the_screen("top-left")
-        elif action == p_c:
-            self.location_on_the_screen("center")
-        else:
-            for act, val in op_actions:
-                if action == act:
-                    self.set_opacity(val)
-                    break
+    def _exit_application(self):
+        self.close()
+        app = QApplication.instance()
+        if app:
+            app.quit()
+
+    # Context menu for quick actions
+    def contextMenuEvent(self, event):
+        menu = QMenu(self)
+        self._apply_menu_style(menu)
+        self._populate_context_menu(menu, from_tray=False)
+        menu.exec_(self.mapToGlobal(event.pos()))
 
     def closeEvent(self, event):
         self.save_state()
+        if getattr(self, "tray_icon", None) is not None:
+            self.tray_icon.hide()
         if hasattr(self, "worker") and self.worker:
             self.worker.stop()
             if self.worker.isRunning():
@@ -1352,6 +1397,9 @@ def main():
     app.setApplicationName("key-caster")
     app.setOrganizationName("key-caster")
     app.setDesktopFileName("key-caster")
+    app_icon = resolve_app_icon()
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)
 
     # Enable clean termination handling in Qt event loop
     signal.signal(signal.SIGINT, lambda *_: (app.quit(), os._exit(0)))
