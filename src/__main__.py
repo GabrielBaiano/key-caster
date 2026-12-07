@@ -1,12 +1,14 @@
 #!/usr/bin/python3
 
 import argparse
+import errno
 import os
+import re
 import signal
 import subprocess
 import sys
 from collections import deque
-from typing import Optional
+from typing import Dict, List, Optional, Tuple
 
 
 def make_window_sticky_and_top(win_id: int):
@@ -62,9 +64,9 @@ except ImportError:
     from src.ui.ModKeyDisplayer import ModKeyDisplayer
 
 try:
-    from xkb_resolver import XkbResolver, classify_keyboard_device
+    from xkb_resolver import XkbResolver, classify_keyboard_device, get_device_name
 except ImportError:
-    from src.xkb_resolver import XkbResolver, classify_keyboard_device
+    from src.xkb_resolver import XkbResolver, classify_keyboard_device, get_device_name
 
 try:
     from theme import BUILTIN_THEMES, Theme, resolve_theme
@@ -179,12 +181,60 @@ def get_caps_lock_state() -> bool:
     return False
 
 
+SCANCODE_FALLBACK_MAP: Dict[int, str] = {
+    1: "esc",
+    2: "1", 3: "2", 4: "3", 5: "4", 6: "5", 7: "6", 8: "7", 9: "8", 10: "9", 11: "0",
+    12: "-", 13: "=", 14: "backspace", 15: "tab",
+    16: "q", 17: "w", 18: "e", 19: "r", 20: "t", 21: "y", 22: "u", 23: "i", 24: "o", 25: "p",
+    26: "[", 27: "]", 28: "enter",
+    30: "a", 31: "s", 32: "d", 33: "f", 34: "g", 35: "h", 36: "j", 37: "k", 38: "l",
+    39: ";", 40: "'", 41: "`", 43: "\\",
+    44: "z", 45: "x", 46: "c", 47: "v", 48: "b", 49: "n", 50: "m",
+    51: ",", 52: ".", 53: "/", 57: "space", 58: "caps lock",
+    102: "↖", 103: "up", 104: "⇞", 105: "left", 106: "right",
+    107: "↘", 108: "down", 109: "⇟", 110: "Ins", 111: "delete",
+}
+
+
+def parse_proc_input_devices(description: str, type_name: str = "kbd") -> List[str]:
+    """Parses /proc/bus/input/devices safely into deduplicated /dev/input/eventN paths."""
+    paths: List[str] = []
+    seen = set()
+    for block in re.split(r"\r?\n\s*\r?\n", description.strip()):
+        if not block:
+            continue
+        handlers_line = None
+        for line in block.splitlines():
+            if line.startswith("H: Handlers="):
+                handlers_line = line
+                break
+        if not handlers_line:
+            continue
+        tokens = handlers_line.split("=", 1)[1].split()
+        if type_name not in tokens:
+            continue
+        ev_match = None
+        for tok in tokens:
+            ev_match = re.fullmatch(r"event(\d+)", tok)
+            if ev_match:
+                break
+        if not ev_match:
+            continue
+        dev_path = f"/dev/input/event{ev_match.group(1)}"
+        if dev_path not in seen:
+            seen.add(dev_path)
+            paths.append(dev_path)
+    return paths
+
+
 def patch_keyboard_linux():
     """
     Patches keyboard library internals on Linux:
     1. Bypasses root checks for users in the 'input' group.
-    2. Gracefully handles stale or disconnected USB devices without exit() or unhandled tracebacks.
-    3. Handles dumpkeys console failures cleanly when unprivileged.
+    2. Parses /proc/bus/input/devices safely without failing on empty names or missing eventN.
+    3. Raises an explicit error if zero input devices can be opened instead of blocking silently.
+    4. Gracefully handles stale or disconnected USB devices without exit() or unhandled tracebacks.
+    5. Handles dumpkeys console failures cleanly when unprivileged.
     """
     try:
         import queue
@@ -198,20 +248,50 @@ def patch_keyboard_linux():
         orig_event_device = nc.EventDevice
 
         class RobustEventDevice(orig_event_device):
+            def __init__(self, path):
+                super().__init__(path)
+                self.open_error = None
+
             @property
             def input_file(self):
                 if self._input_file is None:
                     try:
                         self._input_file = open(self.path, "rb")
-                    except (IOError, OSError):
+                        self.open_error = None
+                    except (IOError, OSError) as exc:
+                        self.open_error = exc
                         return None
                 return self._input_file
 
         class RobustAggregatedEventDevice(object):
             def __init__(self, devices, output=None):
                 self.event_queue = queue.Queue()
-                self.devices = [d for d in devices if d.input_file is not None]
-                self.output = output or (self.devices[0] if self.devices else None)
+                self.devices = []
+                failed_opens = []
+                for d in devices:
+                    if d.input_file is not None:
+                        self.devices.append(d)
+                    else:
+                        failed_opens.append((getattr(d, "path", "?"), getattr(d, "open_error", None)))
+
+                if not self.devices:
+                    has_perm_err = any(
+                        isinstance(err, PermissionError)
+                        or getattr(err, "errno", None) in (errno.EACCES, errno.EPERM)
+                        for _, err in failed_opens
+                    )
+                    if has_perm_err:
+                        raise PermissionError(
+                            "Permission denied opening /dev/input/event* devices. "
+                            "Check `id -nG` for 'input'. If missing, run `sudo usermod -aG input $USER` "
+                            "and reboot (on Ubuntu/GNOME logout alone may keep the old user session). "
+                            "You can also verify with `sudo -E`."
+                        )
+                    raise RuntimeError(
+                        "No readable keyboard input devices found in /dev/input/event*."
+                    )
+
+                self.output = output or self.devices[0]
 
                 def start_reading(device):
                     while True:
@@ -230,8 +310,22 @@ def patch_keyboard_linux():
             def read_event(self):
                 return self.event_queue.get(block=True)
 
+            def write_event(self, type, code, value):
+                if self.output is not None:
+                    self.output.write_event(type, code, value)
+
+        def robust_list_devices_from_proc(type_name):
+            try:
+                with open("/proc/bus/input/devices", "r", encoding="utf-8", errors="ignore") as f:
+                    description = f.read()
+            except FileNotFoundError:
+                return
+            for dev_path in parse_proc_input_devices(description, type_name):
+                yield nc.EventDevice(dev_path)
+
         nc.EventDevice = RobustEventDevice
         nc.AggregatedEventDevice = RobustAggregatedEventDevice
+        nc.list_devices_from_proc = robust_list_devices_from_proc
 
         orig_build_tables = nk.build_tables
 
@@ -259,6 +353,86 @@ def patch_keyboard_linux():
 
 
 patch_keyboard_linux()
+
+
+def inspect_input_devices() -> Dict[str, object]:
+    """Collects user group, keyboard device accessibility, and XkbResolver diagnostics."""
+    groups: List[str] = []
+    try:
+        import grp
+        groups = [grp.getgrgid(gid).gr_name for gid in os.getgroups()]
+    except Exception:
+        pass
+
+    matched_paths: List[str] = []
+    proc_error: Optional[str] = None
+    try:
+        with open("/proc/bus/input/devices", "r", encoding="utf-8", errors="ignore") as f:
+            matched_paths = parse_proc_input_devices(f.read(), "kbd")
+    except Exception as exc:
+        proc_error = str(exc)
+
+    device_entries = []
+    for path in matched_paths:
+        name = get_device_name(path) or "<unknown>"
+        try:
+            with open(path, "rb"):
+                status = "OK"
+                readable = True
+        except Exception as exc:
+            status = f"ERR: {exc}"
+            readable = False
+        device_entries.append(
+            {"path": path, "name": name, "status": status, "readable": readable}
+        )
+
+    resolvers = {}
+    for lay in ("auto", "us", "abnt2"):
+        r = XkbResolver(layout=lay)
+        resolvers[lay] = {
+            "available": r.available,
+            "rmlvo": getattr(r, "current_rmlvo", None),
+            "error": getattr(r, "init_error", None),
+        }
+
+    return {
+        "groups": groups,
+        "proc_error": proc_error,
+        "devices": device_entries,
+        "resolvers": resolvers,
+    }
+
+
+def run_diagnostics() -> int:
+    """Prints environment, input device permissions, and XKB resolver diagnostics."""
+    info = inspect_input_devices()
+    print("Key-caster Diagnostics")
+    print("======================")
+    print(
+        f"Session: XDG_SESSION_TYPE={os.environ.get('XDG_SESSION_TYPE', '')!r}, "
+        f"WAYLAND_DISPLAY={os.environ.get('WAYLAND_DISPLAY', '')!r}, "
+        f"DISPLAY={os.environ.get('DISPLAY', '')!r}, "
+        f"QT_QPA_PLATFORM={os.environ.get('QT_QPA_PLATFORM', '')!r}"
+    )
+    groups = info["groups"]
+    print(f"Groups: {', '.join(groups) if groups else '<unavailable>'}")
+    if groups and "input" not in groups and os.geteuid() != 0:
+        print("  [!] User is NOT in 'input' group (run `sudo usermod -aG input $USER` and reboot).")
+
+    if info["proc_error"]:
+        print(f"Input devices: failed to read /proc/bus/input/devices: {info['proc_error']}")
+    else:
+        devices = info["devices"]
+        print(f"Matched kbd devices: {len(devices)}")
+        for d in devices:
+            print(f"  {d['path']} ({d['name']}) -> {d['status']}")
+
+    print("XkbResolver:")
+    for lay, r in info["resolvers"].items():
+        print(f"  {lay}: available={r['available']}, rmlvo={r['rmlvo']}, error={r['error']}")
+
+    has_readable = any(d["readable"] for d in info["devices"])
+    return 0 if has_readable else 1
 
 
 def detect_system_layout() -> str:
@@ -421,7 +595,13 @@ class Worker(QThread):
     }
     shift_maps["br"] = shift_maps["abnt2"]
 
-    def __init__(self, layout: str = "auto", paused: bool = False, privacy: bool = False):
+    def __init__(
+        self,
+        layout: str = "auto",
+        paused: bool = False,
+        privacy: bool = False,
+        debug: bool = False,
+    ):
         super().__init__()
         self._running = True
         self.is_auto = (layout == "auto")
@@ -429,6 +609,7 @@ class Worker(QThread):
         self.active_auto_layout = detect_system_layout()
         self.is_paused = paused
         self.is_privacy = privacy
+        self.debug = debug
         self.is_caps_lock = get_caps_lock_state()
 
         # Piscina de resolvers em cache para trocar de layout na velocidade da luz
@@ -519,13 +700,19 @@ class Worker(QThread):
             return
 
         try:
+            if not any(r.available for r in self.resolvers.values()):
+                self.error_occurred.emit(
+                    "libxkbcommon.so.0 could not be initialized; using basic US scancode fallback."
+                )
             last = keyboard.KeyboardEvent(event_type=keyboard.KEY_UP, scan_code=0)
+            if hasattr(keyboard, "_os_keyboard") and hasattr(keyboard._os_keyboard, "init"):
+                keyboard._os_keyboard.init()
         except Exception as exc:
             self.error_occurred.emit(
                 f"Keyboard access error: {exc}\n"
                 "To run without sudo, add your user to the input group:\n"
                 "  sudo usermod -aG input $USER\n"
-                "(then log out and log back in)"
+                "(then log out and log back in, or reboot if your session keeps old groups)"
             )
             return
 
@@ -598,6 +785,12 @@ class Worker(QThread):
             resolved = resolver.resolve(
                 e.scan_code, is_shift=is_shift, is_caps_lock=self.is_caps_lock
             )
+            if self.debug:
+                print(
+                    f"[Key-Caster Debug] dev={getattr(e, 'device', None)} "
+                    f"sc={e.scan_code} type={e.event_type} name={e.name!r} resolved={resolved}",
+                    file=sys.stderr,
+                )
 
             if resolved:
                 if resolved["type"] == "modifier":
@@ -618,8 +811,10 @@ class Worker(QThread):
             else:
                 if is_key_down and not is_holding:
                     raw_name = e.name
-                    # Se o dumpkeys cuspir 'unknown', joga fora
-                    if raw_name != "unknown":
+                    if not raw_name or raw_name == "unknown":
+                        raw_name = SCANCODE_FALLBACK_MAP.get(e.scan_code)
+
+                    if raw_name and raw_name != "unknown":
                         eff_caps = self.is_caps_lock ^ is_shift
                         if is_shift:
                             active_table = self.shift_maps.get(
@@ -659,6 +854,7 @@ class MainWindow(QMainWindow):
         config_path: str = None,
         save_state_enabled: bool = False,
         enable_tray: Optional[bool] = None,
+        debug: bool = False,
     ):
         super().__init__()
 
@@ -691,7 +887,7 @@ class MainWindow(QMainWindow):
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WA_X11DoNotAcceptFocus, True)
         self.setAttribute(Qt.WA_X11NetWmWindowTypeDock, True)
-        self.setWindowOpacity(self.opacity_val)
+        self._apply_window_opacity()
 
         # Ensure window stays on top and bypasses window managers so it cannot be tiled
         self.setWindowFlags(
@@ -729,7 +925,7 @@ class MainWindow(QMainWindow):
         self.layout_timer.start()
 
         # Background worker for keyboard events
-        self.worker = Worker(layout=layout, paused=paused, privacy=privacy)
+        self.worker = Worker(layout=layout, paused=paused, privacy=privacy, debug=debug)
         self.worker.key_pressed.connect(self.on_key_pressed)
         self.worker.space_pressed.connect(self.on_space_pressed)
         self.worker.modifiers_updated.connect(self.on_modifiers_updated)
@@ -791,9 +987,14 @@ class MainWindow(QMainWindow):
         if hasattr(self, "worker") and not self.worker.is_auto:
             self.layout = layout
 
+    def _apply_window_opacity(self):
+        qpa = QApplication.platformName() if QApplication.instance() else ""
+        if qpa != "wayland":
+            self.setWindowOpacity(self.opacity_val)
+
     def set_opacity(self, opacity: float):
         self.opacity_val = max(0.1, min(1.0, float(opacity)))
-        self.setWindowOpacity(self.opacity_val)
+        self._apply_window_opacity()
         self.bg_alpha = self.opacity_val
         if hasattr(self, "central_widget") and hasattr(self, "theme"):
             self.central_widget.apply_theme(self.theme, bg_alpha=self.bg_alpha)
@@ -995,6 +1196,8 @@ class MainWindow(QMainWindow):
     @pyqtSlot(str)
     def on_worker_error(self, message: str):
         print(f"\n[Key-Caster Warning] {message}\n", file=sys.stderr)
+        if getattr(self, "tray_icon", None) is not None:
+            self.tray_icon.setToolTip("Key-caster — Input Error (see terminal)")
 
     def clear_display(self):
         self.key_dis.clear_keys()
@@ -1041,7 +1244,7 @@ class MainWindow(QMainWindow):
                 region = QRegion(desktop.availableGeometry())
         return region
 
-    def clamp_coordinates(self, target_x: int, target_y: int, cursor_pos: Optional[QPoint] = None) -> tuple[int, int]:
+    def clamp_coordinates(self, target_x: int, target_y: int, cursor_pos: Optional[QPoint] = None) -> Tuple[int, int]:
         """Clamps (target_x, target_y) so the window stays completely within visible screen boundaries."""
         w = self.width()
         h = self.height()
@@ -1274,7 +1477,7 @@ class MainWindow(QMainWindow):
             app.quit()
 
 
-def main():
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Key-caster: Lightweight on-screen keystroke displayer for Linux."
     )
@@ -1376,8 +1579,27 @@ def main():
         default=None,
         help="Background card alpha transparency between 0.05 and 1.0 (default: 1.0)",
     )
+    parser.add_argument(
+        "--diagnose",
+        action="store_true",
+        default=False,
+        help="Print input device permissions and XKB resolver diagnostics, then exit",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        default=False,
+        help="Log captured evdev events and key resolution details to stderr",
+    )
+    return parser
 
+
+def main():
+    parser = build_arg_parser()
     args = parser.parse_args()
+
+    if args.diagnose:
+        sys.exit(run_diagnostics())
 
     # Route Qt platform plugin dynamically (override system defaults like 'wayland;xcb' that break overlays)
     if args.platform == "xcb":
@@ -1440,6 +1662,7 @@ def main():
         privacy=privacy,
         config_path=args.config,
         save_state_enabled=save_state_enabled,
+        debug=args.debug,
     )
     window.restore_position(position=position, custom_x=custom_x, custom_y=custom_y)
     window.show()

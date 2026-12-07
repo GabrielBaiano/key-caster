@@ -8,6 +8,7 @@ import ctypes
 import os
 import re
 import subprocess
+import sys
 from typing import Any, Dict, Optional
 
 
@@ -49,6 +50,8 @@ def get_system_rmlvo(user_layout: str = "auto") -> Dict[str, Optional[bytes]]:
 
     # 2. Query active layout from setxkbmap (active under Xwayland / desktop)
     active_layout = None
+    active_variant = None
+    active_options = None
     try:
         out = subprocess.check_output(
             ["setxkbmap", "-query"],
@@ -58,7 +61,10 @@ def get_system_rmlvo(user_layout: str = "auto") -> Dict[str, Optional[bytes]]:
         for line in out.splitlines():
             if line.startswith("layout:"):
                 active_layout = line.split(":", 1)[1].strip()
-                break
+            elif line.startswith("variant:"):
+                active_variant = line.split(":", 1)[1].strip()
+            elif line.startswith("options:"):
+                active_options = line.split(":", 1)[1].strip()
     except Exception:
         pass
 
@@ -79,6 +85,9 @@ def get_system_rmlvo(user_layout: str = "auto") -> Dict[str, Optional[bytes]]:
             rmlvo["variant"] = cosmic_pairs[0][1]
             rmlvo["options"] = cosmic_options
         else:
+            lc_layout = None
+            lc_variant = None
+            lc_options = None
             try:
                 out = subprocess.check_output(
                     ["localectl", "status"],
@@ -88,13 +97,28 @@ def get_system_rmlvo(user_layout: str = "auto") -> Dict[str, Optional[bytes]]:
                 for line in out.splitlines():
                     line = line.strip()
                     if line.startswith("X11 Layout:"):
-                        rmlvo["layout"] = line.split(":", 1)[1].strip().split(",")[0]
+                        val = line.split(":", 1)[1].strip().split(",")[0].strip()
+                        if val and val != "(unset)":
+                            lc_layout = val
                     elif line.startswith("X11 Variant:"):
-                        rmlvo["variant"] = line.split(":", 1)[1].strip().split(",")[0]
+                        val = line.split(":", 1)[1].strip().split(",")[0].strip()
+                        if val and val != "(unset)":
+                            lc_variant = val
                     elif line.startswith("X11 Options:"):
-                        rmlvo["options"] = line.split(":", 1)[1].strip()
+                        val = line.split(":", 1)[1].strip()
+                        if val and val != "(unset)":
+                            lc_options = val
             except Exception:
                 pass
+
+            if lc_layout:
+                rmlvo["layout"] = lc_layout
+                rmlvo["variant"] = lc_variant
+                rmlvo["options"] = lc_options
+            elif active_layout:
+                rmlvo["layout"] = active_layout.split(",")[0].strip()
+                rmlvo["variant"] = active_variant.split(",")[0].strip() if active_variant else None
+                rmlvo["options"] = active_options
 
     # Apply explicit user layout override if specified
     if user_layout and user_layout != "auto":
@@ -110,6 +134,7 @@ def get_system_rmlvo(user_layout: str = "auto") -> Dict[str, Optional[bytes]]:
             rmlvo["variant"] = ""
         else:
             rmlvo["layout"] = clean_l
+            rmlvo["variant"] = None
 
     return {
         k: (v.encode("utf-8") if isinstance(v, str) and v else None)
@@ -214,13 +239,16 @@ class XkbResolver:
     def __init__(self, layout: str = "auto"):
         self.available = False
         self.xkb = None
+        self._ctx = None
+        self.init_error: Optional[str] = None
         self.layout = layout
         self._init_xkb(layout)
 
     def _init_xkb(self, layout: str):
         try:
             self.xkb = ctypes.CDLL("libxkbcommon.so.0")
-        except Exception:
+        except Exception as exc:
+            self.init_error = f"Failed to load libxkbcommon.so.0: {exc}"
             return
 
         class xkb_rule_names(ctypes.Structure):
@@ -279,21 +307,49 @@ class XkbResolver:
         ]
 
         rmlvo = get_system_rmlvo(layout)
-        names = self.RuleNames(
-            rules=rmlvo.get("rules"),
-            model=rmlvo.get("model"),
-            layout=rmlvo.get("layout"),
-            variant=rmlvo.get("variant"),
-            options=rmlvo.get("options"),
-        )
-
         ctx = self.xkb.xkb_context_new(0)
-        self.keymap = self.xkb.xkb_keymap_new_from_names(ctx, ctypes.byref(names), 0)
-        if not self.keymap:
+        self._ctx = ctx
+        if not ctx:
+            self.init_error = "xkb_context_new returned NULL"
             return
+
+        def compile_keymap(cfg: Dict[str, Optional[bytes]]):
+            names = self.RuleNames(
+                rules=cfg.get("rules"),
+                model=cfg.get("model"),
+                layout=cfg.get("layout"),
+                variant=cfg.get("variant"),
+                options=cfg.get("options"),
+            )
+            return self.xkb.xkb_keymap_new_from_names(ctx, ctypes.byref(names), 0)
+
+        self.keymap = compile_keymap(rmlvo)
+        if not self.keymap:
+            orig_desc = f"layout={rmlvo.get('layout')}, variant={rmlvo.get('variant')}"
+            if rmlvo.get("variant") or rmlvo.get("options"):
+                fallback_rmlvo = dict(rmlvo, variant=None, options=None)
+                self.keymap = compile_keymap(fallback_rmlvo)
+                if self.keymap:
+                    rmlvo = fallback_rmlvo
+                    self.init_error = f"Fallback keymap used after failing ({orig_desc})"
+                    print(f"[Key-Caster Warning] {self.init_error}", file=sys.stderr)
+
+            if not self.keymap and rmlvo.get("layout") != b"us":
+                us_rmlvo = {"rules": None, "model": None, "layout": b"us", "variant": None, "options": None}
+                self.keymap = compile_keymap(us_rmlvo)
+                if self.keymap:
+                    rmlvo = us_rmlvo
+                    self.init_error = f"Fallback to 'us' keymap after failing ({orig_desc})"
+                    print(f"[Key-Caster Warning] {self.init_error}", file=sys.stderr)
+
+            if not self.keymap:
+                self.init_error = f"xkb_keymap_new_from_names failed ({orig_desc})"
+                print(f"[Key-Caster Warning] {self.init_error}", file=sys.stderr)
+                return
 
         self.state = self.xkb.xkb_state_new(self.keymap)
         if not self.state:
+            self.init_error = "xkb_state_new returned NULL"
             return
 
         self.shift_idx = self.xkb.xkb_keymap_mod_get_index(self.keymap, b"Shift")

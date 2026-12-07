@@ -708,4 +708,143 @@ def test_app_icon_and_tray_indicator(qapp):
     win.close()
 
 
+def test_parse_proc_input_devices():
+    from src.__main__ import parse_proc_input_devices
+
+    sample = """
+I: Bus=0011 Vendor=0001 Product=0001 Version=ab83
+N: Name=""
+P: Phys=isa0060/serio0/input0
+H: Handlers=sysrq kbd event0 leds
+
+I: Bus=0019 Vendor=0000 Product=0001 Version=0000
+N: Name="Power Button"
+P: Phys=PNP0C0C/button/input0
+H: Handlers=kbd
+
+I: Bus=0003 Vendor=046d Product=c52b Version=0111
+N: Name="Logitech USB Receiver Mouse"
+H: Handlers=mouse0 event5
+
+I: Bus=0003 Vendor=046d Product=c52b Version=0111
+N: Name="Logitech USB Receiver Keyboard"
+H: Handlers=sysrq kbd event6 leds
+
+I: Bus=0003 Vendor=046d Product=c52b Version=0111
+N: Name="Logitech USB Receiver Duplicate"
+H: Handlers=kbd event6
+"""
+    assert parse_proc_input_devices(sample, "kbd") == [
+        "/dev/input/event0",
+        "/dev/input/event6",
+    ]
+
+
+def test_robust_aggregated_device_errors():
+    import keyboard._nixcommon as nc
+    from src.__main__ import patch_keyboard_linux
+
+    patch_keyboard_linux()
+
+    class DeniedDevice:
+        def __init__(self, path):
+            self.path = path
+            self.open_error = PermissionError(13, "Permission denied", path)
+
+        @property
+        def input_file(self):
+            return None
+
+    with pytest.raises(PermissionError):
+        nc.AggregatedEventDevice([DeniedDevice("/dev/input/event0")])
+
+    with pytest.raises(RuntimeError):
+        nc.AggregatedEventDevice([])
+
+
+def test_get_system_rmlvo_clears_default_variant_for_localectl(monkeypatch):
+    import subprocess
+    from src import xkb_resolver
+
+    monkeypatch.setattr(xkb_resolver.os.path, "isfile", lambda _p: False)
+
+    def fake_check_output(cmd, **_kwargs):
+        if cmd[0] == "setxkbmap":
+            raise FileNotFoundError("setxkbmap not found")
+        if cmd[0] == "localectl":
+            return "   System Locale: LANG=en_US.UTF-8\n       VC Keymap: de\n      X11 Layout: de\n"
+        raise RuntimeError(cmd)
+
+    monkeypatch.setattr(subprocess, "check_output", fake_check_output)
+    rmlvo = xkb_resolver.get_system_rmlvo("auto")
+    assert rmlvo["layout"] == b"de"
+    assert rmlvo["variant"] is None
+
+
+def test_xkb_resolver_invalid_variant_recovers(monkeypatch):
+    from src import xkb_resolver
+
+    monkeypatch.setattr(
+        xkb_resolver,
+        "get_system_rmlvo",
+        lambda _layout="auto": {
+            "rules": None,
+            "model": None,
+            "layout": b"de",
+            "variant": b"alt-intl",
+            "options": None,
+        },
+    )
+    resolver = xkb_resolver.XkbResolver(layout="auto")
+    assert resolver.available is True
+    assert resolver.current_rmlvo["layout"] == b"de"
+    assert resolver.current_rmlvo["variant"] is None
+    assert resolver.init_error is not None
+
+
+def test_worker_scancode_fallback_when_xkb_unavailable(monkeypatch):
+    import keyboard
+    from types import SimpleNamespace
+
+    worker = Worker(layout="us")
+    for r in worker.resolvers.values():
+        r.available = False
+
+    events = iter([
+        SimpleNamespace(event_type=keyboard.KEY_DOWN, scan_code=30, name="unknown", device="/dev/input/event0"),
+        SimpleNamespace(event_type=keyboard.KEY_UP, scan_code=30, name=None, device="/dev/input/event0"),
+        SimpleNamespace(event_type=keyboard.KEY_DOWN, scan_code=28, name=None, device="/dev/input/event0"),
+    ])
+
+    def fake_read_event():
+        try:
+            return next(events)
+        except StopIteration:
+            worker.stop()
+            return SimpleNamespace(event_type=keyboard.KEY_UP, scan_code=28, name=None, device="/dev/input/event0")
+
+    monkeypatch.setattr(keyboard, "read_event", fake_read_event)
+    if hasattr(keyboard, "_os_keyboard"):
+        monkeypatch.setattr(keyboard._os_keyboard, "init", lambda: None)
+
+    pressed = []
+    errors = []
+    worker.key_pressed.connect(pressed.append)
+    worker.error_occurred.connect(errors.append)
+    worker.run()
+
+    assert pressed == ["a", "↩"]
+    assert len(errors) == 1
+    assert "libxkbcommon" in errors[0]
+
+
+def test_build_arg_parser_diagnose_and_debug():
+    from src.__main__ import build_arg_parser
+
+    parser = build_arg_parser()
+    args = parser.parse_args(["--diagnose", "--debug"])
+    assert args.diagnose is True
+    assert args.debug is True
+
+
 
