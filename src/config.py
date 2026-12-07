@@ -200,6 +200,11 @@ def load_config(path: Optional[str] = None) -> Dict[str, Any]:
     return config
 
 
+def _escape_toml_string(val: str) -> str:
+    """Escapes backslashes and double quotes for basic TOML string serialization."""
+    return val.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def dump_toml(data: Dict[str, Any]) -> str:
     """Formats configuration dictionary into a clean TOML string."""
     lines = [
@@ -222,7 +227,7 @@ def dump_toml(data: Dict[str, Any]) -> str:
         elif isinstance(val, int):
             lines.append(f"{key} = {val}")
         elif isinstance(val, str):
-            lines.append(f'{key} = "{val}"')
+            lines.append(f'{key} = "{_escape_toml_string(val)}"')
 
     for section_name, section_dict in sorted(sections.items()):
         if not section_dict:
@@ -240,7 +245,7 @@ def dump_toml(data: Dict[str, Any]) -> str:
             elif isinstance(v, int):
                 lines.append(f"{k} = {v}")
             elif isinstance(v, str):
-                lines.append(f'{k} = "{v}"')
+                lines.append(f'{k} = "{_escape_toml_string(v)}"')
 
     lines.append("")
     return "\n".join(lines)
