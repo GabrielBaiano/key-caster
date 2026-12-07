@@ -167,3 +167,18 @@ def test_main_window_restore_position_and_fallback(qapp):
     assert win.is_custom_pos is False
     assert win.current_position == "bottom-right"
     assert win.x() < 99999
+
+
+def test_dump_toml_escapes_quotes():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cfg_path = os.path.join(tmpdir, "quotes.toml")
+        data = dict(DEFAULT_CONFIG)
+        data["theme"] = "custom"
+        data["custom_theme"] = {
+            "bg_color": "#111111",
+            "font_family": '"Fira Code", "DejaVu Sans", sans-serif',
+        }
+        assert save_config(data, cfg_path) is True
+        loaded = load_config(cfg_path)
+        assert loaded["theme"] == "custom"
+        assert loaded["custom_theme"]["font_family"] == '"Fira Code", "DejaVu Sans", sans-serif'
